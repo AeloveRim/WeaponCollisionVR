@@ -34,6 +34,9 @@ void ZacOnFrame::InstallFrameHook() {
     }
 }
 
+void UpdateReflectAimAssist();
+void ClearReflectAimAssist();
+
 bool isOurFnRunning = false;
 long long highest_run_time = 0;
 long long total_run_time = 0;
@@ -67,6 +70,7 @@ void ZacOnFrame::OnFrameUpdate() {
 
             if (!ui->GameIsPaused() && count_after_pause <= 0) {  // Not in menu, not in console, but can't detect in load
 
+                UpdateReflectAimAssist();
                 ZacOnFrame::CollisionDetection();
 
                 iFrameCount++;
@@ -100,6 +104,465 @@ void ZacOnFrame::OnFrameUpdate() {
                              // This function takes 0 us. Very fast
                                 // TODO: see if we place it here, can the spider save crash again?
 }
+
+namespace {
+    // >>> plugin-lookup
+    // Finds a form by the plugin that defines it and its ID inside that plugin.
+    // TESDataHandler::LookupForm can't be used: it computes the full FormID from the load index,
+    // and this CommonLibSSE-NG version gets that wrong for ESL flagged plugins in VR (with Skyrim VR ESL Support)
+    template <class T>
+    T* LookupPluginForm(RE::FormID localID, std::string_view plugin) {
+        auto* dataHandler = RE::TESDataHandler::GetSingleton();
+        if (!dataHandler) return nullptr;
+        const auto sameName = [](std::string_view a, std::string_view b) {
+            return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](char x, char y) {
+                return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+            });
+        };
+        for (auto* form : dataHandler->GetFormArray<T>()) {
+            if (!form) continue;
+            const RE::FormID id = form->GetFormID();
+            const RE::FormID mask = (id >> 24) == 0xFE ? 0xFFF : 0xFFFFFF;
+            if ((id & mask) != localID) continue;
+            const auto* file = form->GetFile(0);
+            if (file && sameName(file->fileName, plugin)) return form;
+        }
+        return nullptr;
+    }
+    // <<< plugin-lookup
+
+    // >>> perk-lock
+    // Parses "Plugin.esp|0x123456". Returns false if the text is malformed.
+    bool ParsePerkSpec(const std::string& spec, std::string& plugin, std::uint32_t& localID) {
+        const auto trim = [](std::string s) {
+            const auto first = s.find_first_not_of(" \t\"");
+            if (first == std::string::npos) return std::string{};
+            return s.substr(first, s.find_last_not_of(" \t\"") - first + 1);
+        };
+        const auto sep = spec.find('|');
+        if (sep == std::string::npos) return false;
+        plugin = trim(spec.substr(0, sep));
+        std::string id = trim(spec.substr(sep + 1));
+        if (id.starts_with("0x") || id.starts_with("0X")) id.erase(0, 2);
+        if (plugin.empty() || id.empty() || id.size() > 8 ||
+            id.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) {
+            return false;
+        }
+        const auto raw = static_cast<std::uint32_t>(std::stoul(id, nullptr, 16));
+        // Drop the load order part, in case a full ID was copied from the console or xEdit
+        localID = (raw >> 24) == 0xFE ? (raw & 0xFFF) : (raw & 0xFFFFFF);
+        return localID != 0;
+    }
+    // <<< perk-lock
+
+    // One of these per ini option that can be locked behind a perk
+    class PerkLock {
+    public:
+        explicit PerkLock(const char* iniKey) : key(iniKey) {}
+
+        bool Allows(RE::Actor* playerActor, const std::string& spec) {
+            if (spec.find_first_not_of(" \t\"") == std::string::npos) return true;
+
+            // Only look the perk up again when the ini value changes
+            if (spec != resolvedSpec) {
+                resolvedSpec = spec;
+                perk = nullptr;
+                std::string plugin;
+                std::uint32_t localID = 0;
+                if (!ParsePerkSpec(spec, plugin, localID)) {
+                    log::error("{}: can't parse '{}'. Expected PluginName|FormID. Feature is locked", key, spec);
+                } else if (auto* dataHandler = RE::TESDataHandler::GetSingleton(); dataHandler) {
+                    perk = LookupPluginForm<RE::BGSPerk>(localID, plugin);
+                    if (perk) {
+                        log::info("{}: using perk '{}' ({:x})", key, perk->GetName(), perk->GetFormID());
+                    } else {
+                        log::error("{}: no perk {:x} found in '{}'. Feature is locked", key, localID, plugin);
+                    }
+                }
+            }
+
+            return perk && playerActor->HasPerk(perk);
+        }
+
+    private:
+        const char* key;
+        std::string resolvedSpec;
+        RE::BGSPerk* perk = nullptr;
+    };
+
+    PerkLock slowPerkLock{"ProjectileSlowRequiredPerk"};
+    PerkLock reflectPerkLock{"ProjectileReflectRequiredPerk"};
+    PerkLock reflectShieldPerkLock{"ProjectileReflectShieldRequiredPerk"};
+    PerkLock reflectAimPerkLock{"ReflectAimAssistRequiredPerk"};
+}  // namespace
+
+namespace {
+    // >>> parry-spells
+    constexpr const char* kParryEffectsPlugin = "WeaponCollisionParryEffects.esp";
+    constexpr RE::FormID kSpellParrySelf = 0x800;
+    constexpr RE::FormID kSpellParryEnemy = 0x801;
+    constexpr RE::FormID kSpellProjectileParry = 0x802;
+
+    struct ParrySpellForms {
+        RE::SpellItem* self = nullptr;
+        RE::SpellItem* enemy = nullptr;
+        RE::SpellItem* projectile = nullptr;
+    };
+
+    // Looked up once, on the first parry, when game data is guaranteed to be loaded
+    const ParrySpellForms& GetParrySpells() {
+        static ParrySpellForms spells;
+        static bool resolved = false;
+        if (resolved) return spells;
+
+        auto* dataHandler = RE::TESDataHandler::GetSingleton();
+        if (!dataHandler) return spells;
+        resolved = true;
+
+        if (!dataHandler->LookupModByName(kParryEffectsPlugin)) {
+            log::info("{} not present. Parry spells disabled", kParryEffectsPlugin);
+            return spells;
+        }
+        spells.self = LookupPluginForm<RE::SpellItem>(kSpellParrySelf, kParryEffectsPlugin);
+        spells.enemy = LookupPluginForm<RE::SpellItem>(kSpellParryEnemy, kParryEffectsPlugin);
+        spells.projectile = LookupPluginForm<RE::SpellItem>(kSpellProjectileParry, kParryEffectsPlugin);
+        if (!spells.self || !spells.enemy || !spells.projectile) {
+            log::warn("{} is present but one or more parry spells were not found", kParryEffectsPlugin);
+        }
+        return spells;
+    }
+
+    // The player casts `spell` on the actor with `targetID`. Runs as a task, like this mod's sounds and sparks
+    void QueueParrySpell(RE::SpellItem* spell, RE::FormID targetID) {
+        if (!spell) return;
+        SKSE::GetTaskInterface()->AddTask([spell, targetID]() {
+            auto* player = RE::PlayerCharacter::GetSingleton();
+            auto* target = RE::TESForm::LookupByID<RE::Actor>(targetID);
+            if (!player || !target || !player->Is3DLoaded() || !target->Is3DLoaded()) return;
+            auto* caster = player->GetMagicCaster(RE::MagicSystem::CastingSource::kInstant);
+            if (!caster) return;
+            caster->CastSpellImmediate(spell, false, target, 1.0f, false, 0.0f, player);
+        });
+    }
+
+    void OnWeaponParried(RE::Actor* player, RE::Actor* enemy, bool isShieldBlock) {
+        if (!bEnableParrySpells || (isShieldBlock && !bParrySpellsOnShieldBlock)) return;
+        const auto& spells = GetParrySpells();
+        QueueParrySpell(spells.self, player->GetFormID());
+        QueueParrySpell(spells.enemy, enemy->GetFormID());
+    }
+
+    void OnProjectileParried(RE::Actor* player) {
+        if (!bEnableParrySpells) return;
+        QueueParrySpell(GetParrySpells().projectile, player->GetFormID());
+    }
+    // <<< parry-spells
+}  // namespace
+
+namespace {
+    // >>> reflect
+    // What a projectile was made of. Has to be captured before the parry code strips it off the projectile
+    struct ProjectileSource {
+        RE::BGSProjectile* base = nullptr;
+        RE::MagicItem* spell = nullptr;
+        RE::TESAmmo* ammo = nullptr;
+        RE::TESObjectWEAP* weapon = nullptr;
+        RE::EnchantmentItem* enchantment = nullptr;
+        RE::AlchemyItem* poison = nullptr;
+        float power = 1.0f;
+        float scale = 1.0f;
+    };
+
+    ProjectileSource CaptureProjectileSource(RE::Projectile* proj) {
+        ProjectileSource source;
+        auto* base = proj->GetBaseObject();
+        source.base = base ? base->As<RE::BGSProjectile>() : nullptr;
+        const auto& runtime = proj->GetProjectileRuntimeData();
+        source.spell = runtime.spell;
+        source.ammo = runtime.ammoSource;
+        source.weapon = runtime.weaponSource;
+        if (source.ammo && !source.weapon && source.base) source.weapon = source.base->data.defaultWeaponSource;
+        source.power = runtime.power;
+        source.scale = runtime.scale;
+        if (proj->Is(RE::FormType::ProjectileArrow)) {
+            const auto& arrow = static_cast<RE::ArrowProjectile*>(proj)->GetArrowRuntimeData();
+            source.enchantment = arrow.enchantItem;
+            source.poison = arrow.poison;
+        }
+        return source;
+    }
+
+    float Dot(const RE::NiPoint3& a, const RE::NiPoint3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+
+    RE::NiAVObject* GetViewNode(RE::Actor* player) {
+        if (REL::Module::IsVR()) {
+            // The HMD node (kNode_HmdNode in SKSEVR). UprightHmdNode can't be used, it ignores looking up or down
+            return *reinterpret_cast<RE::NiNode**>(reinterpret_cast<std::uintptr_t>(player) + 0x570);
+        }
+        auto* camera = RE::PlayerCamera::GetSingleton();
+        return camera ? camera->cameraRoot.get() : nullptr;
+    }
+
+    // Treats an actor as a vertical capsule. If the path from a to b passes through it,
+    // returns true and sets t to where along the path (0 to 1) it is closest
+    bool PathHitsActor(const RE::NiPoint3& a, const RE::NiPoint3& b, RE::Actor* actor, float& t) {
+        const float height = actor->GetHeight();
+        const float radius = std::clamp(height * 0.2f, 20.0f, 100.0f);
+        RE::NiPoint3 bottom = actor->GetPosition();
+        bottom.z += radius;
+        const RE::NiPoint3 axis(0.0f, 0.0f, std::max(height - 2.0f * radius, 0.0f));
+        const RE::NiPoint3 path = b - a;
+        const float pathSq = Dot(path, path), axisSq = Dot(axis, axis);
+
+        // Closest points between two segments, by alternating projection
+        float s = 0.5f;
+        t = 0.0f;
+        for (int i = 0; i < 16; i++) {
+            const RE::NiPoint3 onAxis = bottom + axis * s;
+            t = pathSq > 0.0f ? std::clamp(Dot(onAxis - a, path) / pathSq, 0.0f, 1.0f) : 0.0f;
+            s = axisSq > 0.0f ? std::clamp(Dot(a + path * t - bottom, axis) / axisSq, 0.0f, 1.0f) : 0.0f;
+        }
+        return (a + path * t).GetDistance(bottom + axis * s) < radius;
+    }
+
+    // Direction from the projectile to the spot the player is looking at
+    bool GetReflectDirection(RE::Actor* player, const RE::NiPoint3& from, RE::NiPoint3& dir) {
+        auto* view = GetViewNode(player);
+        if (!view) return false;
+        const RE::NiPoint3 eye = view->world.translate;
+        RE::NiPoint3 gaze(view->world.rotate.entry[0][1], view->world.rotate.entry[1][1], view->world.rotate.entry[2][1]);
+        if (gaze.Length() <= 0.0f) return false;
+        gaze /= gaze.Length();
+
+        // The projectile starts at the weapon, not at the eyes, so we need to know how far away the player is looking
+        // for the two lines to meet. Use the nearest actor on the line of sight, or a default distance
+        constexpr float kMaxSight = 8000.0f;
+        float depth = kMaxSight;
+        bool found = false;
+        if (auto* processLists = RE::ProcessLists::GetSingleton(); processLists) {
+            for (auto& handle : processLists->highActorHandles) {
+                auto actor = handle.get();
+                if (!actor || actor.get() == player || actor->IsDead() || !actor->Is3DLoaded()) continue;
+                float t = 0.0f;
+                if (PathHitsActor(eye, eye + gaze * kMaxSight, actor.get(), t) && t * kMaxSight < depth) {
+                    depth = t * kMaxSight;
+                    found = true;
+                }
+            }
+        }
+        if (!found) depth = 2000.0f;
+
+        dir = eye + gaze * depth - from;
+        if (dir.Length() <= 0.0f) return false;
+        dir /= dir.Length();
+        return true;
+    }
+
+    // Aim assist. A reflected projectile is launched normally, then aimed once as soon as we can read its real speed
+    constexpr float kUnitsPerMeter = 69.99125f;
+    constexpr float kProjectileGravity = 9.81f * kUnitsPerMeter;  // multiplied by the gravity of the projectile form
+
+    struct PendingAim {
+        RE::ProjectileHandle projectile;
+        RE::ActorHandle target;
+        float gravity;
+        int frames;
+    };
+    std::vector<PendingAim> pendingAims;
+
+    // The visible enemy closest to the center of the player's view, within the assist angle
+    RE::Actor* FindAimAssistTarget(RE::Actor* player) {
+        auto* view = GetViewNode(player);
+        auto* processLists = RE::ProcessLists::GetSingleton();
+        if (!view || !processLists) return nullptr;
+        const RE::NiPoint3 eye = view->world.translate;
+        RE::NiPoint3 gaze(view->world.rotate.entry[0][1], view->world.rotate.entry[1][1], view->world.rotate.entry[2][1]);
+        if (gaze.Length() <= 0.0f) return nullptr;
+        gaze /= gaze.Length();
+
+        RE::Actor* best = nullptr;
+        float bestCos = std::cos(fReflectAimAssistAngle * 3.14159265f / 180.0f);
+        for (auto& handle : processLists->highActorHandles) {
+            auto ptr = handle.get();
+            auto* actor = ptr.get();
+            if (!actor || actor == player || actor->IsDead() || !actor->Is3DLoaded()) continue;
+
+            // Looking at the head or the legs of a close enemy should count too
+            float actorCos = -1.0f;
+            for (float part : {0.25f, 0.55f, 0.85f}) {
+                RE::NiPoint3 toPart = actor->GetPosition() - eye;
+                toPart.z += actor->GetHeight() * part;
+                if (toPart.Length() <= 0.0f) continue;
+                toPart /= toPart.Length();
+                actorCos = std::max(actorCos, Dot(toPart, gaze));
+            }
+            if (actorCos < bestCos) continue;
+            if (!actor->IsHostileToActor(player)) continue;
+            bool unused = false;
+            if (!player->HasLineOfSight(actor, unused)) continue;
+            bestCos = actorCos;
+            best = actor;
+        }
+        return best;
+    }
+
+    // Velocity of length `speed` that takes a projectile from `from` to the target, using the flatter of the two arcs.
+    // Returns false if the target is out of range
+    bool SolveAim(const RE::NiPoint3& from, const RE::NiPoint3& target, const RE::NiPoint3& targetVelocity,
+                  float speed, float gravity, RE::NiPoint3& result) {
+        float time = 0.0f;
+        for (int i = 0; i < 6; i++) {  // each pass refines the flight time, and with it the predicted position
+            const RE::NiPoint3 to = target + targetVelocity * time - from;
+            const float dist = std::sqrt(to.x * to.x + to.y * to.y);
+            if (gravity < 1.0f || dist < 1.0f) {
+                const float length = to.Length();
+                if (length <= 0.0f) return false;
+                result = to * (speed / length);
+                time = length / speed;
+                continue;
+            }
+            const float v2 = speed * speed;
+            const float disc = v2 * v2 - gravity * (gravity * dist * dist + 2.0f * to.z * v2);
+            if (disc < 0.0f) return false;
+            const float angle = std::atan((v2 - std::sqrt(disc)) / (gravity * dist));
+            const float horizontal = speed * std::cos(angle);
+            result = RE::NiPoint3(to.x / dist * horizontal, to.y / dist * horizontal, speed * std::sin(angle));
+            time = dist / horizontal;
+        }
+        return true;
+    }
+
+    // Returns true when this entry is finished with
+    bool UpdatePendingAim(PendingAim& aim) {
+        auto projPtr = aim.projectile.get();
+        auto* proj = projPtr.get();
+        if (!proj || ++aim.frames > 15) return true;
+        // Give the game a frame to initialize the projectile
+        if (aim.frames < 2 || !proj->Is3DLoaded()) return false;
+
+        auto& runtime = proj->GetProjectileRuntimeData();
+        if (runtime.impacts.begin() != runtime.impacts.end()) return true;
+        const float speed = runtime.linearVelocity.Length();
+        if (speed < 100.0f) return false;
+
+        auto targetPtr = aim.target.get();
+        auto* target = targetPtr.get();
+        if (!target || target->IsDead() || !target->Is3DLoaded()) return true;
+
+        RE::NiPoint3 targetPos = target->GetPosition();
+        targetPos.z += target->GetHeight() * 0.6f;
+        RE::NiPoint3 targetVelocity;
+        if (auto* controller = target->GetCharController(); controller) {
+            RE::hkVector4 havok;
+            controller->GetLinearVelocityImpl(havok);
+            // Only lead horizontal movement
+            targetVelocity.x = havok.quad.m128_f32[0] * kUnitsPerMeter;
+            targetVelocity.y = havok.quad.m128_f32[1] * kUnitsPerMeter;
+            constexpr float kMaxLeadSpeed = 1500.0f;
+            if (const float s = targetVelocity.Length(); s > kMaxLeadSpeed) targetVelocity = targetVelocity * (kMaxLeadSpeed / s);
+            targetVelocity = targetVelocity * fReflectAimAssistLead;
+        }
+
+        RE::NiPoint3 velocity;
+        if (!SolveAim(proj->GetPosition(), targetPos, targetVelocity, speed, aim.gravity, velocity)) {
+            log::debug("Aim assist: target out of range. Speed:{}", speed);
+            return true;
+        }
+        runtime.linearVelocity = velocity;
+        proj->data.angle.x = -std::asin(std::clamp(velocity.z / speed, -1.0f, 1.0f));
+        proj->data.angle.z = std::atan2(velocity.x, velocity.y);
+        log::debug("Aim assist: aimed. Speed:{}. Gravity:{}. Target speed:{}", speed, aim.gravity, targetVelocity.Length());
+        return true;
+    }
+
+    // Fires the same spell or arrow again, with the player as the caster or archer.
+    // The game handles everything else: damage, effects, explosions, collision
+    void StartReflect(RE::Actor* player, RE::Projectile* proj, RE::TESObjectREFR* sender,
+                      const ProjectileSource& source, bool shieldParry) {
+        if (!bEnableProjReflect || sender == player) return;
+        if (shieldParry) {
+            if (!bEnableProjReflectShield || !reflectShieldPerkLock.Allows(player, sProjReflectShieldPerk)) return;
+        } else if (!reflectPerkLock.Allows(player, sProjReflectPerk)) {
+            return;
+        }
+
+        const bool isArrow = source.ammo && source.weapon;
+        const bool isSpell = !isArrow && source.spell && !source.spell->effects.empty();
+        if (!source.base || (!isArrow && !isSpell)) {
+            log::debug("Projectile has no spell or ammo and weapon to reflect");
+            return;
+        }
+
+        const RE::NiPoint3 origin = proj->GetPosition();
+        RE::NiPoint3 dir;
+        if (!GetReflectDirection(player, origin, dir)) {
+            log::warn("Can't get the view direction. Projectile is not reflected");
+            return;
+        }
+        const float angleX = -std::asin(std::clamp(dir.z, -1.0f, 1.0f));
+        const float angleZ = std::atan2(dir.x, dir.y);
+
+        RE::ActorHandle target;
+        if (bReflectAimAssist && reflectAimPerkLock.Allows(player, sReflectAimAssistPerk)) {
+            if (auto* actor = FindAimAssistTarget(player); actor) target = actor->GetHandle();
+        }
+
+        // Launch as a task: we are in the middle of going through the existing projectiles
+        SKSE::GetTaskInterface()->AddTask([handle = proj->GetHandle(), source, isArrow, origin, angleX, angleZ, target]() {
+            auto* shooter = static_cast<RE::Actor*>(RE::PlayerCharacter::GetSingleton());
+            if (!shooter || !shooter->Is3DLoaded()) return;
+
+            RE::Projectile::LaunchData data{};
+            data.origin = origin;
+            data.projectileBase = source.base;
+            data.shooter = shooter;
+            data.combatController = shooter->GetActorRuntimeData().combatController;
+            data.angleX = angleX;
+            data.angleZ = angleZ;
+            data.parentCell = shooter->GetParentCell();
+            data.castingSource = RE::MagicSystem::CastingSource::kOther;
+            data.power = 1.0f;
+            data.scale = 1.0f;
+            data.autoAim = false;
+            data.useOrigin = true;
+            if (isArrow) {
+                data.ammoSource = source.ammo;
+                data.weaponSource = source.weapon;
+                data.enchantItem = source.enchantment;
+                data.poison = source.poison;
+                data.power = source.power;
+            } else {
+                data.spell = source.spell;
+                data.scale = source.scale;
+                for (auto* effect : source.spell->effects) {
+                    if (effect) data.area = std::max(data.area, static_cast<std::int32_t>(effect->effectItem.area));
+                }
+            }
+
+            RE::ProjectileHandle launched;
+            RE::Projectile::Launch(&launched, data);
+
+            if (!launched) {
+                log::warn("Failed to launch the reflected projectile");
+                return;
+            }
+            log::debug("Reflected projectile. Is arrow:{}", isArrow);
+            if (target) {
+                pendingAims.push_back({launched, target, source.base->data.gravity * kProjectileGravity * fAimAssistGravityMult, 0});
+            }
+            if (auto old = handle.get(); old) old->Disable();
+        });
+    }
+    // <<< reflect
+}  // namespace
+
+void UpdateReflectAimAssist() {
+    for (auto it = pendingAims.begin(); it != pendingAims.end();) {
+        it = UpdatePendingAim(*it) ? pendingAims.erase(it) : it + 1;
+    }
+}
+
+void ClearReflectAimAssist() { pendingAims.clear(); }
 
 void ZacOnFrame::CollisionDetection() {
     // log::trace("iFrameCount is:{}", iFrameCount);
@@ -255,15 +718,16 @@ void ZacOnFrame::CollisionDetection() {
         FillShieldCenterNormal(playerActor, shieldCenter, shieldNormal);
     }
     
-    // If player is blocking and doesn't have shield, return
-    if (playerActor->IsBlocking() && !bHasShield) {
-        log::trace("Player is blocking");
-        return;
-    }
+    // If player is blocking and doesn't have shield, they can't parry, but they can still slow down projectiles
+    const bool bWeaponBlocking = playerActor->IsBlocking() && !bHasShield;
 
     // If bPlayerMustBeAttacking is true, which is default true for SE/AE, and default false for VR
     // Then we return here, because player must be attacking to parry
     bool bAbleToParry = true;
+    if (bWeaponBlocking) {
+        log::trace("Player is blocking");
+        bAbleToParry = false;
+    }
     if (bPlayerMustBeAttacking) {
         if (!playerActor->AsActorState()) {
             log::warn("Fail to get ActorState for player");
@@ -460,7 +924,8 @@ void ZacOnFrame::CollisionDetection() {
             //     virtualKeyboard->IsEnabled(),
             //               virtualKeyboard->buttonNameIDMap.size(), virtualKeyboard->deviceButtons.size());
             log::trace("iFrameCount:{}, iFrameTriggerPress:{}", iFrameCount, iFrameTriggerPress);
-            if (iFrameCount - iFrameTriggerPress < 3 && iFrameCount - iFrameTriggerPress >= 0) {
+            if (iFrameCount - iFrameTriggerPress < 3 && iFrameCount - iFrameTriggerPress >= 0 &&
+                slowPerkLock.Allows(playerActor, sProjSlowPerk)) {
                 bool byPassMagCheck = false || (fProjSlowCost == 0);
                 if (iFrameCount - iFrameSlowCost < 90 && iFrameCount - iFrameSlowCost >= 0) {
                     byPassMagCheck = true;
@@ -517,6 +982,7 @@ void ZacOnFrame::CollisionDetection() {
         // If is missile (spell projectiles like fireballs) and bMagicProjParry is false, make shortestDist invalid
         if (!bMagicProjParry && isMissile) shortestDist.dist = 9999.0f;
         // If using shield, compare with shield collision
+        bool bShieldIsClosest = false;
         if (isUsingShield && bEnableShieldCollision) {
             if (speedL >= fProjShieldSpeedThres) {
                 float extraLength = isSlowed ? 0 : 30.0f;
@@ -526,7 +992,10 @@ void ZacOnFrame::CollisionDetection() {
                     proj->GetPosition() - velocity / velocity.Length() * (fProjLength / 2 + extraLength);
                 DistResult shieldDist =
                     DistForShield(shieldCenter, shieldNormal, fShieldRadius, posProjHead, posProjTail);
-                if (shortestDist.dist > shieldDist.dist) shortestDist = shieldDist; 
+                if (shortestDist.dist > shieldDist.dist) {
+                    shortestDist = shieldDist;
+                    bShieldIsClosest = true;
+                }
             }
         }
         if (shortestDist.dist > fProjCollisionDistThres || (isMissile && shortestDist.dist > fProjCollisionDistThres + 15.0f)) {
@@ -542,6 +1011,7 @@ void ZacOnFrame::CollisionDetection() {
 
         // Mark as parried, to avoid being parried multiple times
         parriedProj.PushParried(proj);
+        OnProjectileParried(playerActor);
 
         proj->SetActivationBlocked(true); // picking up parried arrow may CTD
 
@@ -589,6 +1059,9 @@ void ZacOnFrame::CollisionDetection() {
             LaunchArrow(proj, playerActor, caster);
         }*/
 
+        // Remember what this projectile was, in case we reflect it
+        const ProjectileSource reflectSource = CaptureProjectileSource(proj);
+
         // Trying to disable its spell. Disabling weaponSource and ammoSource seems not very useful
         projRuntime.spell = nullptr;
         projRuntime.explosion = nullptr;
@@ -596,6 +1069,10 @@ void ZacOnFrame::CollisionDetection() {
         projRuntime.ammoSource = nullptr;
         projRuntime.power = 0.0f;
         projRuntime.weaponDamage = 0.0f;
+
+        // The shield is in the left hand, so a left hand parry with a shield equipped is also a shield parry
+        const bool bShieldParry = bShieldIsClosest || (bHasShield && shortestDist.proj_isLeft);
+        StartReflect(playerActor, proj, caster, reflectSource, bShieldParry);
 
         // Slow time
         TimeSlowEffect(playerActor, iTimeSlowFrameProj);
@@ -889,6 +1366,7 @@ void ZacOnFrame::CollisionDetection() {
 
                 // Collision effects
                 CollisionEffect(playerActor, actorNPC, contactPos, isEnemyLeft, isPlayerLeft);
+                OnWeaponParried(playerActor, actorNPC, bHasShield && isPlayerLeft);
             }
         }
     }
@@ -1435,12 +1913,12 @@ bool ZacOnFrame::FrameGetWeaponPos(RE::Actor* actor, RE::NiPoint3& posWeaponBott
                 isGreatSword = true;
                 isEquipL = false;
                 isEquipR = true;
-            } else if (equipWeapL->IsTwoHandedAxe() ) {
-                isTwoHandedAxe = true;
-                isEquipL = false;
-                isEquipR = true;
             } else if (equipWeapL->HasKeywordString("WeapTypeWarhammer")) {
                 isWarHammer = true;
+                isEquipL = false;
+                isEquipR = true;
+            } else if (equipWeapL->IsTwoHandedAxe() ) {
+                isTwoHandedAxe = true;
                 isEquipL = false;
                 isEquipR = true;
             } else if (equipWeapL->HasKeywordString("WeapTypeDagger")) {
@@ -1556,32 +2034,32 @@ bool ZacOnFrame::FrameGetWeaponPos(RE::Actor* actor, RE::NiPoint3& posWeaponBott
         ) { // only enable fist collision when both hands are fist
         float reachL(0.0f), handleL(0.0f);
         if (isFistL) { 
-            reachL = 20.0f;
-            handleL = 10.0f;
+            reachL = fReachFist;
+            handleL = fHandleFist;
             log::trace("Left: fist. actor:{}", actor->GetBaseObject()->GetName());
         } else if (isBow) { // OK
-            reachL = 0.0f;
-            handleL = 0.0f;
+            reachL = fReachBow;
+            handleL = fHandleBow;
             log::trace("Left: bow. actor:{}", actor->GetBaseObject()->GetName());
         } else if (isDaggerL) { // OK
-            reachL = 40.0f;
-            handleL = 10.0f;
+            reachL = fReachDagger;
+            handleL = fHandleDagger;
             log::trace("Left: dagger. actor:{}", actor->GetBaseObject()->GetName());
         } else if (isSwordL) { // OK
-            reachL = 90.0f;
-            handleL = 12.0f;
+            reachL = fReachSword;
+            handleL = fHandleSword;
             log::trace("Left: sword. actor:{}", actor->GetBaseObject()->GetName());
         } else if (isAxeL) { // OK
-            reachL = 60.0f;
-            handleL = 12.0f;
+            reachL = fReachWarAxe;
+            handleL = fHandleWarAxe;
             log::trace("Left: axe. actor:{}", actor->GetBaseObject()->GetName());
         } else if (isMaceL) { // OK
-            reachL = 60.0f;
-            handleL = 12.0f;
+            reachL = fReachMace;
+            handleL = fHandleMace;
             log::trace("Left: mace. actor:{}", actor->GetBaseObject()->GetName());
         } else if (isStaffL) { // OK
-            reachL = 70.0f;
-            handleL = 70.0f;
+            reachL = fReachStaff;
+            handleL = fHandleStaff;
             log::trace("Left: staff. actor:{}", actor->GetBaseObject()->GetName());
         } else if (hasShield) {
             reachL = fShieldRadius;
@@ -1622,36 +2100,40 @@ bool ZacOnFrame::FrameGetWeaponPos(RE::Actor* actor, RE::NiPoint3& posWeaponBott
         ) {
         float reachR(0.0f), handleR(0.0f);
         if (isFistR) {
-            reachR = 20.0f;
-            handleR = 10.0f;
+            reachR = fReachFist;
+            handleR = fHandleFist;
             log::trace("Right: fist. actor:{}", actor->GetBaseObject()->GetName());
-        }else if (isTwoHandedAxe || isWarHammer) { // OK
-            reachR = 70.0f;
-            handleR = 45.0f;
-            log::trace("Right: two-handed axe/hammer. actor:{}", actor->GetBaseObject()->GetName());
+        } else if (isWarHammer) { // OK
+            reachR = fReachWarhammer;
+            handleR = fHandleWarhammer;
+            log::trace("Right: warhammer. actor:{}", actor->GetBaseObject()->GetName());
+        } else if (isTwoHandedAxe) { // OK
+            reachR = fReachBattleaxe;
+            handleR = fHandleBattleaxe;
+            log::trace("Right: battleaxe. actor:{}", actor->GetBaseObject()->GetName());
         } else if (isGreatSword) { // OK
-            reachR = 100.0f;
-            handleR = 20.0f;
+            reachR = fReachGreatsword;
+            handleR = fHandleGreatsword;
             log::trace("Right: two-handed greatsword. actor:{}", actor->GetBaseObject()->GetName());
         } else if (isDaggerR) { // OK
-            reachR = 40.0f;
-            handleR = 10.0f;
+            reachR = fReachDagger;
+            handleR = fHandleDagger;
             log::trace("Right: dagger. actor:{}", actor->GetBaseObject()->GetName());
         } else if (isSwordR) {  // OK
-            reachR = 90.0f;
-            handleR = 12.0f;
+            reachR = fReachSword;
+            handleR = fHandleSword;
             log::trace("Right: sword. actor:{}", actor->GetBaseObject()->GetName());
         } else if (isAxeR) {  // OK
-            reachR = 60.0f;
-            handleR = 12.0f;
+            reachR = fReachWarAxe;
+            handleR = fHandleWarAxe;
             log::trace("Right: axe. actor:{}", actor->GetBaseObject()->GetName());
         } else if (isMaceR) {  // OK
-            reachR = 60.0f;
-            handleR = 12.0f;
+            reachR = fReachMace;
+            handleR = fHandleMace;
             log::trace("Right: mace. actor:{}", actor->GetBaseObject()->GetName());
         } else if (isStaffR) {  // OK
-            reachR = 70.0f;
-            handleR = 70.0f;
+            reachR = fReachStaff;
+            handleR = fHandleStaff;
             log::trace("Right: staff. actor:{}", actor->GetBaseObject()->GetName());
         } else {
             log::trace("Right: unknown. actor:{}", actor->GetBaseObject()->GetName());
@@ -1787,6 +2269,7 @@ RE::hkVector4 ZacOnFrame::CalculatePushVector(RE::NiPoint3 sourcePos, RE::NiPoin
 
 // Clear every buffer before player load a save
 void ZacOnFrame::CleanBeforeLoad() { 
+    ClearReflectAimAssist();
     colBuffer.Clear();
     PlayerCollision::GetSingleton()->Clear();
     // SpeedRing doesn't really need clear: it will only be used to calculate velocity
