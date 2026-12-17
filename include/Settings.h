@@ -30,6 +30,32 @@ extern float fShieldCollisionDist;  // if two weapons are closer than this numbe
 extern bool bPlayerMustBeAttacking; // Recommended for non-VR players to turn on. VR player should turn off.
 extern float fCollisionSpeedThres; // if set above 1.0, player's weapon speed must exceed this value to trigger collision
 
+// Per weapon type parry range. Reach is from the hand towards the tip, handle is from the hand backwards
+extern float fReachFist;
+extern float fHandleFist;
+extern float fReachDagger;
+extern float fHandleDagger;
+extern float fReachSword;
+extern float fHandleSword;
+extern float fReachWarAxe;
+extern float fHandleWarAxe;
+extern float fReachMace;
+extern float fHandleMace;
+extern float fReachGreatsword;
+extern float fHandleGreatsword;
+extern float fReachBattleaxe;
+extern float fHandleBattleaxe;
+extern float fReachWarhammer;
+extern float fHandleWarhammer;
+extern float fReachStaff;
+extern float fHandleStaff;
+extern float fReachBow;
+extern float fHandleBow;
+
+// Parry spells
+extern bool bEnableParrySpells;
+extern bool bParrySpellsOnShieldBlock;
+
 // Projectile Parry
 extern bool bEnableProjParry;
 extern bool bMagicProjParry;
@@ -46,6 +72,16 @@ extern uint32_t iProjSlowButton1; // 33 is vr trigger. 4096 is xbox controller A
 extern uint32_t iProjSlowButton2;
 extern float fProjWeapSpeedThres;
 extern float fProjShieldSpeedThres;
+extern bool bEnableProjReflect; // send parried projectiles towards where the player is looking
+extern bool bEnableProjReflectShield; // also reflect projectiles parried with a shield
+extern std::string sProjReflectShieldPerk; // perk required for reflecting with a shield. Same format as below
+extern bool bReflectAimAssist; // aim reflected projectiles at an enemy close to where the player is looking
+extern std::string sReflectAimAssistPerk;
+extern float fReflectAimAssistAngle; // degrees
+extern float fReflectAimAssistLead; // 0 aims at where the enemy is, 1 fully predicts their movement
+extern float fAimAssistGravityMult;
+extern std::string sProjReflectPerk; // "Plugin.esp|0xFormID". Empty means no perk required
+extern std::string sProjSlowPerk; // "Plugin.esp|0xFormID". Empty means no perk required
 
 // Parry effect on enemy
 extern float fEnemyPushVelocityMulti;  // the speed multiplier that the enemy will be pushed
@@ -172,6 +208,14 @@ public:
         void Load(CSimpleIniA& a_ini);
     } sDifficulty;
 
+    struct WeaponRanges {
+        void Load(CSimpleIniA& a_ini);
+    } sWeaponRanges;
+
+    struct ParrySpells {
+        void Load(CSimpleIniA& a_ini);
+    } sParrySpells;
+
     struct EffectOnEnemy {
         void Load(CSimpleIniA& a_ini);
     } sEffectOnEnemy;
@@ -278,11 +322,12 @@ public:
     RE::BSEventNotifyControl ProcessEvent(RE::InputEvent* const* eventPtr, RE::BSTEventSource<RE::InputEvent*>*) {
         if (!eventPtr) return RE::BSEventNotifyControl::kContinue;
 
-        auto* event = *eventPtr;
-        if (!event) return RE::BSEventNotifyControl::kContinue;
-
-        if (event->GetEventType() == RE::INPUT_EVENT_TYPE::kButton) {
+        // This is a linked list of all input events of this frame, the button we want may not be the first one
+        for (auto* event = *eventPtr; event; event = event->next) {
+            if (event->GetEventType() != RE::INPUT_EVENT_TYPE::kButton) continue;
             auto* buttonEvent = event->AsButtonEvent();
+            if (!buttonEvent) continue;
+
             auto dxScanCode = buttonEvent->GetIDCode();
             logger::trace("Pressed key {}", dxScanCode);
             if (dxScanCode == iProjSlowButton1 || dxScanCode == iProjSlowButton2) {  // 33 is trigger
