@@ -34,6 +34,32 @@ uint32_t iBlockButton = 33;
 int64_t iFramePressBlockButton = 0;
 float fBlockEnemyLargeRecoilVelocityThres = 100.0f;
 
+// Per weapon type parry range
+float fReachFist = 10.0f;
+float fHandleFist = 10.0f;
+float fReachDagger = 20.0f;
+float fHandleDagger = 10.0f;
+float fReachSword = 90.0f;
+float fHandleSword = 12.0f;
+float fReachWarAxe = 60.0f;
+float fHandleWarAxe = 12.0f;
+float fReachMace = 60.0f;
+float fHandleMace = 12.0f;
+float fReachGreatsword = 100.0f;
+float fHandleGreatsword = 20.0f;
+float fReachBattleaxe = 70.0f;
+float fHandleBattleaxe = 45.0f;
+float fReachWarhammer = 70.0f;
+float fHandleWarhammer = 45.0f;
+float fReachStaff = 70.0f;
+float fHandleStaff = 70.0f;
+float fReachBow = 70.0f;
+float fHandleBow = 70.0f;
+
+// Parry spells
+bool bEnableParrySpells = true;
+bool bParrySpellsOnShieldBlock = false;
+
 // Projectile Parry
 bool bEnableProjParry = true;
 bool bMagicProjParry = true;
@@ -50,6 +76,16 @@ uint32_t iProjSlowButton1 = 33;
 uint32_t iProjSlowButton2 = 33;
 float fProjWeapSpeedThres = 10.0f;
 float fProjShieldSpeedThres = 14.0f;
+bool bEnableProjReflect = false;
+std::string sProjReflectPerk = "";
+bool bReflectAimAssist = false;
+std::string sReflectAimAssistPerk = "";
+float fReflectAimAssistAngle = 10.0f;
+float fReflectAimAssistLead = 1.0f;
+float fAimAssistGravityMult = 1.0f;
+bool bEnableProjReflectShield = false;
+std::string sProjReflectShieldPerk = "";
+std::string sProjSlowPerk = "";
 
 // Enemy
 float fEnemyPushVelocityMulti = 8.0f;
@@ -125,7 +161,9 @@ void Settings::Load() {
 
     sMain.Load(ini);
     sDifficulty.Load(ini);
+    sWeaponRanges.Load(ini);
     sFeedback.Load(ini);
+    sParrySpells.Load(ini);
     sEffectOnEnemy.Load(ini);
     sEffectOnPlayer.Load(ini);
     sExperience.Load(ini);
@@ -230,6 +268,86 @@ void Settings::Difficulty::Load(CSimpleIniA& a_ini) {
 }
 
 
+void Settings::WeaponRanges::Load(CSimpleIniA& a_ini) {
+    static const char* section = "==========1b. Parry Range per Weapon Type==========";
+
+    detail::get_value(a_ini, fReachFist, section, "FistReach",
+        "; The parry hitbox of a weapon is a line through the hand:\n"
+        "; Reach = how far it extends from the hand towards the tip. Handle = how far it extends from the hand backwards.\n"
+        "; Unit: around 1.4 centimeter. Both values are further multiplied by WeaponRangeMultiply.\n"
+        "; These apply to both player and enemies (enemy bows and staves are always ignored).\n"
+        "; Setting a Reach to 0.0 disables weapon collision for that type. To see the result in game, use DebugShowPlayerWeaponRange.\n"
+        ";\n"
+        "; Fists. Default:\"10.0\"");
+    detail::get_value(a_ini, fHandleFist, section, "FistHandle",
+        "; Fists. Default:\"10.0\"");
+    fReachFist = std::max(fReachFist, 0.0f);
+    fHandleFist = std::max(fHandleFist, 0.0f);
+
+    detail::get_value(a_ini, fReachDagger, section, "DaggerReach",
+        "; Daggers. Default:\"20.0\"");
+    detail::get_value(a_ini, fHandleDagger, section, "DaggerHandle",
+        "; Daggers. Default:\"10.0\"");
+    fReachDagger = std::max(fReachDagger, 0.0f);
+    fHandleDagger = std::max(fHandleDagger, 0.0f);
+
+    detail::get_value(a_ini, fReachSword, section, "SwordReach",
+        "; One-handed swords. Default:\"90.0\"");
+    detail::get_value(a_ini, fHandleSword, section, "SwordHandle",
+        "; One-handed swords. Default:\"12.0\"");
+    fReachSword = std::max(fReachSword, 0.0f);
+    fHandleSword = std::max(fHandleSword, 0.0f);
+
+    detail::get_value(a_ini, fReachWarAxe, section, "WarAxeReach",
+        "; One-handed war axes. Default:\"60.0\"");
+    detail::get_value(a_ini, fHandleWarAxe, section, "WarAxeHandle",
+        "; One-handed war axes. Default:\"12.0\"");
+    fReachWarAxe = std::max(fReachWarAxe, 0.0f);
+    fHandleWarAxe = std::max(fHandleWarAxe, 0.0f);
+
+    detail::get_value(a_ini, fReachMace, section, "MaceReach",
+        "; Maces. Default:\"60.0\"");
+    detail::get_value(a_ini, fHandleMace, section, "MaceHandle",
+        "; Maces. Default:\"12.0\"");
+    fReachMace = std::max(fReachMace, 0.0f);
+    fHandleMace = std::max(fHandleMace, 0.0f);
+
+    detail::get_value(a_ini, fReachGreatsword, section, "GreatswordReach",
+        "; Greatswords. Default:\"100.0\"");
+    detail::get_value(a_ini, fHandleGreatsword, section, "GreatswordHandle",
+        "; Greatswords. Default:\"20.0\"");
+    fReachGreatsword = std::max(fReachGreatsword, 0.0f);
+    fHandleGreatsword = std::max(fHandleGreatsword, 0.0f);
+
+    detail::get_value(a_ini, fReachBattleaxe, section, "BattleaxeReach",
+        "; Battleaxes. Default:\"70.0\"");
+    detail::get_value(a_ini, fHandleBattleaxe, section, "BattleaxeHandle",
+        "; Battleaxes. Default:\"45.0\"");
+    fReachBattleaxe = std::max(fReachBattleaxe, 0.0f);
+    fHandleBattleaxe = std::max(fHandleBattleaxe, 0.0f);
+
+    detail::get_value(a_ini, fReachWarhammer, section, "WarhammerReach",
+        "; Warhammers. Default:\"70.0\"");
+    detail::get_value(a_ini, fHandleWarhammer, section, "WarhammerHandle",
+        "; Warhammers. Default:\"45.0\"");
+    fReachWarhammer = std::max(fReachWarhammer, 0.0f);
+    fHandleWarhammer = std::max(fHandleWarhammer, 0.0f);
+
+    detail::get_value(a_ini, fReachStaff, section, "StaffReach",
+        "; Staves. Default:\"70.0\"");
+    detail::get_value(a_ini, fHandleStaff, section, "StaffHandle",
+        "; Staves. Default:\"70.0\"");
+    fReachStaff = std::max(fReachStaff, 0.0f);
+    fHandleStaff = std::max(fHandleStaff, 0.0f);
+
+    detail::get_value(a_ini, fReachBow, section, "BowReach",
+        "; Bows. Default:\"70.0\"");
+    detail::get_value(a_ini, fHandleBow, section, "BowHandle",
+        "; Bows. Default:\"70.0\"");
+    fReachBow = std::max(fReachBow, 0.0f);
+    fHandleBow = std::max(fHandleBow, 0.0f);
+}
+
 void Settings::Feedback::Load(CSimpleIniA& a_ini) {
     static const char* section = "==========2. Parry Feedback==========";
 
@@ -277,6 +395,17 @@ void Settings::Feedback::Load(CSimpleIniA& a_ini) {
     detail::get_value(a_ini, iTimeSlowFrameLargeRecoil, section, "TimeSlowFrameStagger",
                       "; After a parry that staggers enemy, for how many frames should time be slow. \n"
                       "; Default:\"50\"");
+}
+
+void Settings::ParrySpells::Load(CSimpleIniA& a_ini) {
+    static const char* section = "==========2b. Parry Spells==========";
+
+    detail::get_value(a_ini, bEnableParrySpells, section, "EnableParrySpells",
+        "; Cast the spells from WeaponCollisionParryEffects.esp when the player parries a weapon or a projectile.\n"
+        "; Does nothing if that plugin is not enabled. Default:\"true\"");
+
+    detail::get_value(a_ini, bParrySpellsOnShieldBlock, section, "ParrySpellsOnShieldBlock",
+        "; Whether blocking an enemy's weapon with a shield also casts the parry spells. Default:\"false\"");
 }
 
 void Settings::EffectOnEnemy::Load(CSimpleIniA& a_ini) {
@@ -579,6 +708,51 @@ void Settings::Projectile::Load(CSimpleIniA& a_ini) {
     detail::get_value(a_ini, iProjSlowFrame, section, "ProjectileSlowFrame",
         "; How many frames will the projectile be slowed.\n"
         "; Default:\"60\"");
+
+    detail::get_value(a_ini, sProjSlowPerk, section, "ProjectileSlowRequiredPerk",
+        "; Lock the projectile slow down behind a perk. Format: PluginName|FormID\n"
+        "; Example, the vanilla Deflect Arrows perk: Skyrim.esm|0x058F68\n"
+        "; Don't include the load order digits of the FormID. The plugin name includes .esm/.esp/.esl\n"
+        "; If the plugin or perk can't be found, slow down stays locked and an error is written to WeaponCollision.log\n"
+        "; Leave empty for no requirement. Default: empty");
+
+    detail::get_value(a_ini, bEnableProjReflect, section, "EnableProjectileReflect",
+        "; ==== Deflect parried arrows and spell projectiles towards wherever you are looking. They can hit any actor, including whoever fired them.\n"
+        "; The same spell or arrow is fired again with you as the caster or archer, with its normal damage and effects. Default:\"false\"");
+
+    detail::get_value(a_ini, sProjReflectPerk, section, "ProjectileReflectRequiredPerk",
+        "; Lock the projectile reflection with weapons behind a perk. Same format as ProjectileSlowRequiredPerk.\n"
+        "; Leave empty for no requirement. Default: empty");
+
+    detail::get_value(a_ini, bEnableProjReflectShield, section, "EnableProjectileReflectShield",
+        "; Also reflect projectiles parried with a shield. If false, only weapon parries reflect.\n"
+        "; EnableProjectileReflect must be true as well. Default:\"false\"");
+
+    detail::get_value(a_ini, sProjReflectShieldPerk, section, "ProjectileReflectShieldRequiredPerk",
+        "; Lock the projectile reflection with shields behind a perk. Same format as ProjectileSlowRequiredPerk.\n"
+        "; This is separate from ProjectileReflectRequiredPerk, which only applies to weapons.\n"
+        "; Leave empty for no requirement. Default: empty");
+
+    detail::get_value(a_ini, bReflectAimAssist, section, "EnableReflectAimAssist",
+        "; If an enemy is close to where you are looking when you reflect a projectile, aim it at them.\n"
+        "; Accounts for gravity and the enemy's movement. It is aimed once and doesn't home. Default:\"false\"");
+
+    detail::get_value(a_ini, sReflectAimAssistPerk, section, "ReflectAimAssistRequiredPerk",
+        "; Lock the aim assist behind a perk. Same format as ProjectileSlowRequiredPerk.\n"
+        "; Leave empty for no requirement. Default: empty");
+
+    detail::get_value(a_ini, fReflectAimAssistAngle, section, "ReflectAimAssistAngle",
+        "; How far from the center of your view an enemy can be and still be targeted, in degrees. Default:\"10.0\"");
+    fReflectAimAssistAngle = std::clamp(fReflectAimAssistAngle, 0.0f, 90.0f);
+
+    detail::get_value(a_ini, fReflectAimAssistLead, section, "ReflectAimAssistLead",
+        "; How much to aim ahead of a moving enemy. 0.0 aims where they are now, 1.0 aims where they will be. Default:\"1.0\"");
+    fReflectAimAssistLead = std::clamp(fReflectAimAssistLead, 0.0f, 2.0f);
+
+    detail::get_value(a_ini, fAimAssistGravityMult, section, "AimAssistGravityMult",
+        "; Calibration of the drop compensation.\n"
+        "; If assisted arrows land short or below the enemy, raise this. If they fly over the enemy, lower it. Default:\"1.0\"");
+    fAimAssistGravityMult = std::max(fAimAssistGravityMult, 0.0f);
 }
 
 
